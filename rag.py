@@ -1,166 +1,102 @@
-from pathlib import Path
-import os
-from openai import OpenAI
-from dotenv import load_dotenv
-import numpy
+import hashlib
 import json
+import os
+from functools import lru_cache
+from pathlib import Path
+
+import chromadb
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv()
+
+ROOT = Path(__file__).resolve().parent
+KB_FOLDER = ROOT / os.getenv("KB_FOLDER", "knowledge_base")
+VECTOR_STORE_FILE = ROOT / os.getenv("VECTOR_STORE_FILE", "knowledge_base/vector_store.json")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+client = OpenAI(base_url=os.getenv("BASE_URL"), api_key=os.getenv("API_KEY"))
 
 
-load_dotenv();
-
-client = OpenAI(
-    base_url=os.getenv("BASE_URL"),
-    api_key=os.getenv("API_KEY")
-)
-
-EMBEDED_MODEL = os.getenv("EMBEDING_MODEL")
-KB_FOLDER = os.getenv("KB_FOLDER")
-VECTOR_STORE_FILE = os.getenv("VECTOR_STORE_FILE")
-
-def resolve_project_path(path):
-    path = Path(path)
-    if not path.is_absolute():
-        path = Path(__file__).resolve().parent / path
-    return path
-
-
+@lru_cache(maxsize=128)
 def get_embedding(text):
-    response = client.embeddings.create(
-        model="nomic-embed-text",
-        input=text
-    )
-    return response.data[0].embedding;
-
-def cosine_similarity(A,B):
-    dot_prod = numpy.dot(A,B)
-    norm_a = numpy.linalg.norm(A)
-    norm_b = numpy.linalg.norm(B)
-    return dot_prod/ (norm_a * norm_b)
-
-def save_vector_store(chunks):
-    file = resolve_project_path(VECTOR_STORE_FILE)
-    with open(file, "w", encoding="utf-8") as f:
-        json.dump(chunks, f, indent=4)
-def load_vector_store():
-    file = resolve_project_path(VECTOR_STORE_FILE)
-    with open(file, "r", encoding="utf-8") as f:
-        return json.load(f)
+    response = client.embeddings.create(model=EMBED_MODEL, input=text)
+    return response.data[0].embedding
 
 
-# LOADS DOCUMENTS
-def load_documents(folder=KB_FOLDER):
-    documents = []
-    folder = resolve_project_path(folder)
-
-    for filename in sorted(os.listdir(folder)):
-        if not filename.endswith('.txt'):
-            continue
-
-        path = os.path.join(folder, filename);
-        with open(path, 'r', encoding='utf-8') as fs:
-            text = fs.read()
-            documents.append(
-                {
-                    "source":filename,
-                    "text": text,
-                }
-            )
-    return documents;
-
-# add embedding in chunks
-def add_embeddings(chunks, batch_size=100):
-    if batch_size <= 0:
-        raise ValueError("batch_size must be greater than zero")
-
-    for start in range(0, len(chunks), batch_size):
-        batch = chunks[start:start + batch_size]
-        response = client.embeddings.create(
-            model="nomic-embed-text",
-            input=[chunk['text'] for chunk in batch]
-        )
-        for item in response.data:
-            batch[item.index]['vector'] = item.embedding
-
+def read_chunks():
+    if not KB_FOLDER.is_dir():
+        raise FileNotFoundError(KB_FOLDER)
+    chunks = {}
+    for path in sorted(KB_FOLDER.glob("*.txt")):
+        paragraphs = path.read_text(encoding="utf-8").split("\n\n")
+        for index, text in enumerate(filter(None, map(str.strip, paragraphs))):
+            chunks[f"{path.name}#{index}"] = {
+                "text": text,
+                "metadata": {"source": path.name, "chunk_id": index},
+            }
     return chunks
 
-def load_chunks():
-    chunks = []
-    vectorFile = resolve_project_path(VECTOR_STORE_FILE)
-    if os.path.exists(vectorFile):
-        chunks = load_vector_store()
-        print(f"Loaded {len(chunks)} chunks from the vector store file {VECTOR_STORE_FILE}")
-    else:
-        chunks = create_chunk()
-        chunks = add_embeddings(chunks);
-        save_vector_store(chunks)
-        print(f"We have embedded {len(chunks)} chunks from our knowledge base")
-    return chunks;
 
-def create_chunk():
-    if not KB_FOLDER:
-        raise RuntimeError("KB_FOLDER is not set")
-    chunks = []
-    documents = load_documents(KB_FOLDER)
-    for document in documents:
-        chunks.extend(chunk_document(document))
-    return chunks;
+@lru_cache(maxsize=1)
+def get_collection():
+    db = chromadb.PersistentClient(path=str(ROOT / "chromadb_storage"))
+    # Separate models can have incompatible vector dimensions.
+    model_id = hashlib.sha256(EMBED_MODEL.encode()).hexdigest()[:16]
+    collection = db.get_or_create_collection(
+        name=f"zorvex_kb_{model_id}",
+        metadata={"model": EMBED_MODEL},
+        configuration={"hnsw": {"space": "cosine"}},
+        embedding_function=None,
+    )
+    chunks = read_chunks()
+    stored = collection.get(include=["documents"])
+    existing = dict(zip(stored["ids"], stored["documents"]))
+    changed = [key for key, chunk in chunks.items() if existing.get(key) != chunk["text"]]
 
-def chunk_document(document):
-    chunks = []
-    chunk_id=0;
-    for part in document["text"].split("\n\n"):
-        part = part.strip();
-        if part:
-            chunks.append(
-                {
-                    "chunk_id":chunk_id,
-                    "source":document["source"],
-                    "text":part,
-                }
-            )
-            chunk_id+=1;
-    return chunks;
+    if changed:
+        vectors = {}
+        # The original JSON index was built with nomic-embed-text.
+        if EMBED_MODEL == "nomic-embed-text" and VECTOR_STORE_FILE.is_file():
+            records = json.loads(VECTOR_STORE_FILE.read_text(encoding="utf-8"))
+            vectors.update({row["text"]: row["vector"] for row in records})
 
-chunks = load_chunks();
+        # Paragraphs can move to different IDs after an edit.
+        moved = {text: key for key, text in existing.items()}
+        reuse = [moved[chunks[key]["text"]] for key in changed if chunks[key]["text"] in moved]
+        if reuse:
+            rows = collection.get(ids=list(set(reuse)), include=["documents", "embeddings"])
+            vectors.update(zip(rows["documents"], rows["embeddings"].tolist()))
+
+        texts = [chunks[key]["text"] for key in changed]
+        missing = list(dict.fromkeys(text for text in texts if text not in vectors))
+        for start in range(0, len(missing), 100):
+            batch = missing[start:start + 100]
+            response = client.embeddings.create(model=EMBED_MODEL, input=batch)
+            for item in response.data:
+                vectors[batch[item.index]] = item.embedding
+
+        collection.upsert(
+            ids=changed,
+            documents=texts,
+            metadatas=[chunks[key]["metadata"] for key in changed],
+            embeddings=[vectors[text] for text in texts],
+        )
+
+    removed = existing.keys() - chunks.keys()
+    if removed:
+        collection.delete(ids=list(removed))
+    return collection
+
 
 def search(query, top_k=3):
-    query_vector = get_embedding(query)
-    results = []
-    for chunk in chunks:
-        score = cosine_similarity(query_vector, chunk['vector'])
-        results.append({
-            "score":float(score),
-            "source":chunk['source'],
-            "text":chunk['text'],
-            "chunk_id":chunk['chunk_id'],
-            "size":len(chunk['text']),
-        })
-
-    results.sort(key=lambda rec:rec['score'], reverse=True)
-    return results[:top_k]
-
-
-
-
-
-# print(str(documents));
-
-# lets start testing
-
-# def test(query, chunks):
-#     print(f"User Query : {query}")
-#     results = search(query, chunks, 3)
-    # for r in results:
-    #     print(f" {r['score']:.2f} - {r['source']} - {r['size']} characters")
-    #     print(r['text'])
-
-
-
-# test(user_query, chunks)
-# user_query = "What are the benefits of Maternity Leave ?"
-# results = search(user_query, 3)
-# for r in results:
-#         print(f" {r['score']:.2f} - {r['source']} - {r['size']} characters")
-#         print(r['text'])
-
-
+    collection = get_collection()
+    limit = min(top_k, collection.count())
+    if limit <= 0:
+        return []
+    results = collection.query(query_embeddings=[get_embedding(query)], n_results=limit)
+    return [
+        {**metadata, "text": text, "size": len(text), "score": 1.0 - distance}
+        for metadata, text, distance in zip(
+            results["metadatas"][0], results["documents"][0], results["distances"][0]
+        )
+    ]

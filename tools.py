@@ -85,7 +85,8 @@ TOOLS = [
         "function": {
             "name": "search_knowledge_base",
             "description" : "Searches the Zorvex Technologies company knowledge base: leave, medical, HR, hiring, tech, incident "
-                            "reports and travel expense policies. Use it for any question about company policies or documents. "
+                            "reports and travel expense policies. Use it only for explicit questions about company policies or documents, "
+                            "not for personal introductions or general conversation. "
                             "Returns the most relevant passages with their source.",
             "parameters": {
                 "type": "object",

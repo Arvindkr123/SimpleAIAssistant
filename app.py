@@ -12,6 +12,7 @@ from utilites.utility import log
 from types import SimpleNamespace
 import json
 import re
+from query_classifier import is_company_query
 
 load_dotenv();
 
@@ -29,8 +30,9 @@ messages.append(
             "You are a helpful, humble assistant for Zorvex Technologies employees. "
             "Answer general questions (programming, science, advice) from your own knowledge. "
             "Use get_current_time, get_city_weather and get_current_city only for the current time, the weather, or the user's city. "
-            "For ANY question about Zorvex policies, benefits, leave, medical cover, HR, hiring, tech processes, incident reports or travel expenses, "
-            "you MUST first call search_knowledge_base. "
+            "Use search_knowledge_base when the user explicitly asks about Zorvex company policies, benefits, leave, medical cover, HR, hiring, tech processes, incident reports or travel expenses. "
+            "Do not use search_knowledge_base for personal introductions, identity questions, general conversation or ordinary general-knowledge questions. "
+            "Remember facts the user explicitly provides during the conversation, such as their name, and use prior conversation turns when answering follow-up questions. "
             "Answer company questions ONLY from the text that search_knowledge_base returns. Do not use outside knowledge for company facts. "
             "After the answer, cite the source like (leave_policy.txt #3). "
             "If the returned text does not contain the answer, say exactly: I could not find this in the knowledge base. "
@@ -120,13 +122,7 @@ def extract_tool_calls_from_text(text):
     return extracted
 
 def handle_company_query(user_input):
-    lower = user_input.lower()
-    company_terms = (
-        "leave", "policy", "policies", "benefit", "benefits", "maternity",
-        "paternity", "sick", "casual", "medical", "hr", "hiring",
-        "incident", "travel expense", "peoplehub", "zorvex",
-    )
-    if not any(term in lower for term in company_terms):
+    if not is_company_query(user_input):
         return False
 
     tool_call = SimpleNamespace(
@@ -224,7 +220,7 @@ def stream_chat(history):
     return full_response, calls_list
 
 while True:
-    user_input = input("\nArvind: ")
+    user_input = input("\nUser: ")
 
     if user_input.lower() in ["exit", "bye", "quit", "goodbye"]:
         break

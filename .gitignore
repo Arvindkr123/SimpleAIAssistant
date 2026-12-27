@@ -2,3 +2,5 @@
 __pycache__/*
 utilites/__pycache__/*
 __pycache__/*
+
+/chromadb_storage/

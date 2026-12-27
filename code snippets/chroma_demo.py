@@ -1,13 +1,15 @@
 
 import chromadb
 import os
+from pathlib import Path
 from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv();
 
 # Create ChromaDB client
-chroma = chromadb.Client()
+storage = Path(__file__).resolve().parents[1] / "chromadb_storage"
+chroma = chromadb.PersistentClient(path=str(storage))
 
 client = OpenAI(
     base_url=os.getenv("BASE_URL"),
@@ -33,15 +35,7 @@ chunks = {
     "c3": "Medical Policy - Health Insurance\nEvery employee and their family is covered under a family floater health insurance of 5 lakh rupees. Parents can be added at an extra cost."
 }
 
-ids = list(chunks.keys())
-documents = list(chunks.values())
-
-# Create collection
-# this is using the default embedding model, which is currently "text-embedding-3-large"
-# zorvex_collection = chroma.create_collection(
-#     name="zorvax_technology"
-# )
-zorvex_collection = chroma.create_collection(
+zorvex_collection = chroma.get_or_create_collection(
     name="zorvax_technology",
     metadata={"description": "Zorvex Technologies HR Policies and Procedures"},
     configuration={
@@ -51,17 +45,33 @@ zorvex_collection = chroma.create_collection(
     }
 )
 
-embeddings = [get_embedding(document) for document in documents]
+# Existing demo records predate model tracking. Assume they use the current model.
+if "model" not in zorvex_collection.metadata:
+    zorvex_collection.modify(metadata={**zorvex_collection.metadata, "model": EMBED_MODEL})
+if zorvex_collection.metadata["model"] != EMBED_MODEL:
+    raise ValueError("Use a separate collection for a different embedding model.")
 
-# Add documents
-zorvex_collection.add(
-    ids=ids,
-    documents=documents,
-    embeddings=embeddings
-)
+stored = zorvex_collection.get(include=["documents"])
+existing = dict(zip(stored["ids"], stored["documents"]))
+changed = [key for key, text in chunks.items() if existing.get(key) != text]
 
-query_texts = ["How many casual leaves are allowed?"]
-query_embeddings = [get_embedding(q) for q in query_texts]
+if changed:
+    documents = [chunks[key] for key in changed]
+    zorvex_collection.upsert(
+        ids=changed,
+        documents=documents,
+        embeddings=[get_embedding(text) for text in documents],
+    )
+
+# Keep the last query separate so it never appears in document searches.
+query = "How many casual leaves are allowed?"
+cache = chroma.get_or_create_collection(name="zorvax_demo_query")
+cached = cache.get(ids=["last"], include=["documents", "embeddings"])
+if cached["documents"] == [query]:
+    query_embeddings = cached["embeddings"]
+else:
+    query_embeddings = [get_embedding(query)]
+    cache.upsert(ids=["last"], documents=[query], embeddings=query_embeddings)
 
 # Search documents
 results = zorvex_collection.query(
